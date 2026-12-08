@@ -55,7 +55,7 @@ An API rate limiter is a control mechanism that restricts the number of requests
 - **Scalable:** handle the estimated 350K peak RPS and grow horizontally by adding gateway/Redis instances.
 - **Consistent enough:** atomic shared decisions; approximate rolling counts and short rule-update delays are acceptable.
 
-## 2. Traffic Estimation / Back-of-the-Envelope Estimation
+## 2. Back-of-the-Envelope Estimation / Traffic Estimation
 
 Assume **100M daily active users**, **100 calls/user/day**, and a **3× peak factor**.
 
@@ -67,17 +67,25 @@ Assume **100M daily active users**, **100 calls/user/day**, and a **3× peak fac
 | Redis calls | One atomic script/request | ~350K calls/sec at peak |
 | Redis bandwidth | Assume 200 bytes combined per call × 350K | ~70 MB/sec, excluding overhead |
 
-**Memory:** size by active **identity + endpoint** pairs, not just daily users. If 100M pairs each take an assumed 200 bytes, that is **~20 GB primary state**. One replica doubles it to ~40 GB; add headroom. Measure actual Redis overhead and active pair count.
+**Memory:** 
+- Assuming each record size per user request (**identity + endpoint**), is ~200 bytes.
+- 100M active pairs require ~20 GB of primary storage. 
+- With one replica, total memory doubles to ~40 GB.
 
-**Capacity starting point:** 10 primary shards would average ~35K script calls/sec each. Benchmark the actual script before promising throughput or latency. Replicas provide availability; shards distribute write load.
 
-> **Interviewer:** Why are you estimating traffic before choosing databases?
->
-> **Candidate:** Traffic tells us how much shared state, throughput, and network capacity the design needs. Here, hundreds of thousands of checks per second suggest an in-memory shared store.
+**Traffic Distribution:** 
+- Use of 10 primary shards would average ~35K script calls/sec each. 
+- Benchmark the actual script before promising throughput or latency. 
+- Replicas provide availability; shards distribute write load.
+
+> **QNA:** Why are you estimating traffic before choosing databases? Why is sharding important?
+> - Traffic tells us how much shared state, throughput, and network capacity the design needs. Here, hundreds of thousands of checks per second suggest an in-memory shared store.
+> - Sharding distributes data and traffic across multiple servers, preventing any single machine from becoming a bottleneck. It lets the system scale horizontally as load and storage needs grow.
 
 ## 3. Define Core Data Models and APIs
 
-### Core models
+### Core models 
+#### Core models refers to minimum important data and state needed to fulfill the system’s main use cases.
 
 | Model | Essential fields |
 | --- | --- |
@@ -89,6 +97,8 @@ Assume **100M daily active users**, **100 calls/user/day**, and a **3× peak fac
 **Example rule:** `free + orders_read → 100 requests / 60 seconds`.
 
 **Redis state:**
+- Use an endpoint group for ex: `orders_read`, rather than a different key for every order URL. 
+- User identity stays the same across devices and plan changes.
 
 ```text
 Key:   rate_limit:{user_123}:orders_read
@@ -96,12 +106,20 @@ Value: {window_id, current_count, previous_count}
 TTL:   120 seconds for a 60-second sliding window
 ```
 
-Use an endpoint group such as `orders_read`, rather than a different key for every order URL. User identity stays the same across devices and plan changes.
+
+> **QNA:** Why does previous_count matter? How to calculate the rate usage by user?
+> - Some requests from the prior window can still fall within the last 60 seconds. Including it prevents users from exploiting the boundary between two fixed windows. As without previous_count, the users can burst at the end of one minute and again at the start of the next causing uneven traffic.
+> - **Estimate Usage Calculation: estimated_usage = current_count + previous_count × (1 − elapsed_time / window_size)**. 
+> - Example: If current_count = 40 and previous_count = 80 and we are halfway through the current window. Hence, **estimated_usage = 40 + (80 × 0.5) = 80**
 
 **Storage choice:**
+- **Redis:** 
+    - Used on every API request where gateway checks and updates user limit's count in Redis atomically which immediately accepts/rejects requests. 
+    - This is fast, shared, temporary limiter state; supports atomic scripts and expiry.
 
-- **Redis:** fast, shared, temporary limiter state; supports atomic scripts and expiry.
-- **PostgreSQL:** durable, structured rules; low write volume and validated updates.
+- **PostgreSQL:** 
+    - Used for storing durable rate-limit configuration, such as plan limits, endpoint-specific rules, and algorithms. The Rules Service reads these rules and gateways cache them, so PostgreSQL is not queried for every request.
+    - Note to prevent stale cache, when an admin updates a rule, the Rules Service saves it in PostgreSQL and notifies gateways to invalidate or refresh their local cache.
 
 ### Core APIs
 
@@ -187,17 +205,20 @@ Keep current/previous counts and a window ID. Retain state for two windows; expi
 | Token Bucket | Steady refill with controlled bursts |
 | Leaky Bucket | Smooth outgoing work; queued form adds delay |
 
-> **Interviewer:** The diagram also shows Token Bucket. When would you use it?
+> **QNA:** The diagram also shows Token Bucket. When would you use it?
 >
-> **Candidate:** When controlled bursts are part of the requirement. The diagram's example has **100-token capacity**, **10 tokens/sec refill**, and **1 token/request**. It permits a burst of 100 and sustains 10 requests/sec. For an average of 100/min with bursts of 200, use capacity 200 and refill 100/60 tokens/sec. Store tokens and last refill time in Redis.
+> - When controlled bursts are part of the requirement. The diagram's example has **100-token capacity**, **10 tokens/sec refill**, and **1 token/request**. It permits a burst of 100 and sustains 10 requests/sec. For an average of 100/min with bursts of 200, use capacity 200 and refill 100/60 tokens/sec. Store tokens and last refill time in Redis.
+> - **NOTE:** 
+>   - Sliding window limits the number of requests within a moving time period, such as 100 requests in the last 60 seconds which is useful when we want relatively even request rates and fewer boundary burst
+>   - Token Bucket algorithm whereas refills at fixed rate, and each request consumes a token. This allows short bursts when tokens have accumulated, while enforcing a sustained average rate over time.
+
 
 ### 4.4 Prevent race conditions
 
 Perform **read → calculate → decide → update → set expiry** inside one Redis Lua script. Use server time for the calculation.
 
-> **Interviewer:** Two gateways see usage near 99 against a limit of 100. Could both allow a request?
->
-> **Candidate:** The complete scripts execute serially on the same Redis primary. At effectively the same time, the first consumes the last available unit and the second rejects. Separate client-side reads and writes would create a race.
+> **QNA:** Two gateways see usage near 99 against a limit of 100. Could both allow a request?
+>- Redis executes commands sequentially on its primary’s event loop. Each gateway sends the complete “check limit and increment if allowed” logic as one Lua script. Redis does not switch to another script midway through one script, so Gateway B cannot read 99 until Gateway A has finished updating it.
 
 `INCR + EXPIRE` alone describes a fixed-window implementation; a sliding counter must also account for the previous window.
 
@@ -207,9 +228,9 @@ Perform **read → calculate → decide → update → set expiry** inside one R
 - **Shared Redis state:** every gateway uses the same state for an identity/endpoint pair. Expiry removes idle state.
 - **Partitioning:** Redis Cluster distributes identities across shards. A single very busy identity can still create a hot key.
 
-> **Interviewer:** Why not store all counters inside each gateway?
+> **QNA:** Why not store all counters inside each gateway?
 >
-> **Candidate:** Requests can land on different gateways. If each pod gets the full quota independently, the user can receive roughly N times the intended limit across N pods. Shared Redis state avoids that during normal operation.
+> Requests can land on different gateways. If each pod gets the full quota independently, the user can receive roughly N times the intended limit across N pods. Shared Redis state avoids that during normal operation.
 
 ### 4.6 Optional queue
 
@@ -226,6 +247,21 @@ Keep **429 as the default**. Use Kafka/SQS only when the API supports delayed jo
 | Abusive traffic | Edge/IP filtering before expensive work | Coarse IP limits can affect shared networks |
 | Multiple regions | Regional limiter state | Per-region quotas can exceed one global quota |
 
+
+#### **Failure and how to tackle:**
+
+- **More traffic:** Scale out by adding API Gateway instances and Redis shards. This handles overall growth, but one extremely active user can still create a hot key on one shard.
+
+- **Redis node failure:** Keep Redis replicas in separate availability zones and fail over to a replica if the primary fails. A small number of recent counter updates may be lost during failover.
+
+- **Redis unavailable:** Use a short timeout and circuit breaker, then fall back to smaller local in-memory limits at each gateway. This keeps the service available but cannot enforce one exact shared quota across gateways.
+
+- **Rules Service unavailable:** Gateways continue using their cached last-known-valid rules. Requests still work, but newly changed rules do not apply until the service recovers.
+
+- **Abusive traffic:** Block or throttle suspicious IPs at the edge before requests reach the gateway or Redis. The downside is that legitimate users behind a shared IP, such as an office or NAT, may also be affected.
+
+- **Multiple regions:** Maintain rate-limit state separately in each region to avoid cross-region latency. The trade-off is that a user can consume the quota independently in each region, exceeding a single global limit.
+
 **Failure policy:** safe local fallback follows the base diagram. Choose **fail-open** when availability matters most, or **fail-closed** for stricter routes. Dependency failure is not proof of a quota violation; a fail-closed dependency response can be 503.
 
 > **Interviewer:** What if we need a strict global quota?
@@ -233,6 +269,19 @@ Keep **429 as the default**. Use Kafka/SQS only when the API supports delayed jo
 > **Candidate:** Independent regional quotas are insufficient. Split a global budget across regions or coordinate through an authority, accepting additional complexity and possible latency or reduced utilization.
 
 **Monitor:** rejection rate, limiter p99 latency, Redis errors/memory, fallback usage, and rule-update failures. Operational work mainly involves rule management, capacity planning, and failover testing.
+
+## Single-Server vs Distributed Rate Limiter
+
+| Area | Single-server rate limiter | Distributed rate limiter |
+| --- | --- | --- |
+| State | Counters live in one server's local memory | Counters live in shared Redis state |
+| Correctness | Correct only while requests reach that same server | All gateway instances enforce the same quota |
+| Request handling | The server checks its own local counter | The gateway performs an atomic check-and-consume operation in Redis |
+| Scaling | Adding servers can multiply a user's effective quota | Add gateways and Redis shards while keeping one shared quota |
+| Failures | A restart loses local counters | Redis replicas, failover, and local fallback limits improve availability |
+| Best fit | One service or low-scale deployments | Public APIs and multi-instance systems |
+
+For example, with a limit of **100 requests/minute**, two independent servers may each allow 100 requests for the same user. A distributed limiter sends both requests to the same Redis key, such as `rate_limit:{user_123}:orders_read`, so an atomic operation enforces the intended total limit of 100.
 
 ## Summary
 
